@@ -1,30 +1,67 @@
 #!/bin/bash
-# HTTP/HTTPS Download script
-# This script facilitates file download using CURL over HTTP/HTTPS protocol.
-# It reads configuration details from an args file, initiates the download,
-# monitors the progress, and updates the download status.
+# This script is used to download a file via HTTP/HTTPS.
+# Steps:
+# 1. Initialize the log file
+# 2. Read the 4 required args from /tmp/http.args
+#    Args format:
+#    serverAddress=<address> The server address to download the file from (e.g. 192.168.1.100)
+#    sourceFile=<source_file> The source file path on the server (e.g. /files/image.bin)
+#    destDir=<target_dir> The target directory (local path) to save the file (e.g. /tmp/image.bin)
+#    protocol=<protocol> The protocol to use (HTTP or HTTPS)
+# 3. Validate args are present (empty => Invalid)
+# 4. Publish Started immediately
+# 5. Launch curl
+# 6. Wait + monitor progress + map outcome
+# 7. Publish final status By updating Download service properties
+# 8. Cleanup: keep log on failure
 
-# Args File Format:
-#   serverAddress=<address>
-#   sourceFile=<source_file>
-#   destDir=<target_dest_file>
-#   protocol=<protocol_use_to_download>
+readonly PROGRESS_INTERVAL=30
 
-# Function to update DBus properties
-update_dbus_properties() {
-    local sourceFile="$1"
-    local destDir="$2"
-    local downloadStatus="$3"
-    local progress="$4"
+readonly LOG_FILE="/tmp/http.log"
+readonly ARGS_FILE="/tmp/http.args"
 
-    echo "SourceFile: $sourceFile  DestDir: $destDir  Status: $downloadStatus Progress: $progress"
+readonly DL_SERVICE="xyz.openbmc_project.Software.Download"
+readonly DL_OBJ="/xyz/openbmc_project/software"
+readonly DL_IFACE="xyz.openbmc_project.Common.DownloadProgress"
 
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress SourceFile s "$sourceFile"
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress DestDir s "$destDir"
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress Status s "$downloadStatus"
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress Progress y "$progress"
+readonly STATUS_PREFIX="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus"
+readonly STATUS_STARTED="$STATUS_PREFIX.Started"
+readonly STATUS_INPROGRESS="$STATUS_PREFIX.InProgress"
+readonly STATUS_COMPLETED="$STATUS_PREFIX.Completed"
+readonly STATUS_FAILED="$STATUS_PREFIX.Failed"
+readonly STATUS_INVALID="$STATUS_PREFIX.Invalid"
+readonly STATUS_UNKNOWN_HOST="$STATUS_PREFIX.UnknownHost"
+readonly STATUS_BAD_CERT="$STATUS_PREFIX.BadCert"
+
+# function to set a single D-Bus property
+dbus_set() {
+    if ! busctl set-property "$DL_SERVICE" "$DL_OBJ" "$DL_IFACE" "$1" "$2" "$3"; then
+        echo "Error: busctl set-property failed for $DL_SERVICE $DL_OBJ $DL_IFACE $1 ($2) = $3" >&2
+        return 1
+    fi
 }
 
+# function to get an argument from the args file
+get_arg() { grep "^$1=" "$ARGS_FILE" | head -n 1 | cut -d= -f2-; }
+
+# function to publish the progress
+publish_progress() {
+    local sourceFile="$1" destDir="$2" status="$3" progress="$4"
+    dbus_set SourceFile s "$sourceFile"
+    dbus_set DestDir s "$destDir"
+    dbus_set Status s "$status"
+    dbus_set Progress y "$progress"
+}
+
+# If systemd stops this unit publish Failed and exit.
+on_term() {
+    dbus_set Status s "$STATUS_FAILED"
+    dbus_set Progress y 100
+    rm -f "$ARGS_FILE"
+    exit 1
+}
+
+# function to get progress from log file (returns via stdout, not return code)
 get_progress() {
     local logFile="$1"
     local progress=0
@@ -36,233 +73,173 @@ get_progress() {
     if [[ "$latest_progress_line" =~ ([0-9]+(\.[0-9]+)?)% ]]; then
         percentage=${BASH_REMATCH[1]}
         integer_percentage=${percentage%.*}  # Truncate decimal part
-        echo "Latest progress $integer_percentage"
+        echo "Latest progress $integer_percentage" >&2
         progress=$integer_percentage
     else
-        echo "No matching progress found. Set it to 0"
+        echo "No matching progress found. Set it to 0" >&2
         progress=0
     fi
-    return $progress
+    echo "$progress"
 }
 
-logFile="/tmp/http.log"
-argsFile="/tmp/http.args"
+# function to classify the failure from the log file
+classify_failure_from_log() {
+    local logPath="$1"
 
-# Read the cmd_content from argsFile
-cmd_content=$(cat "$argsFile")
+    # Failed (write / output issues)
+    # These are typically runtime/environment errors (e.g. not ready),
+    # not request parameter issues.
+    grep -qi "Failed to open the file" "$logPath" && { echo "$STATUS_FAILED"; return; }
+    grep -qi "Failure writing output" "$logPath" && { echo "$STATUS_FAILED"; return; }
 
-# Create a logFile
-> "$logFile"
+    # Invalid (file not found, 404, etc.)
+    grep -qi "No such file or directory" "$logPath" && { echo "$STATUS_INVALID"; return; }
+    grep -qi "404 Not Found" "$logPath" && { echo "$STATUS_INVALID"; return; }
+    grep -qi "returned error: 404" "$logPath" && { echo "$STATUS_INVALID"; return; }
 
-# Read the content by line
-while IFS= read -r line; do
-    # Extract variable name and value using pattern matching
-    if [[ $line =~ ([a-zA-Z_][a-zA-Z0-9_]*)=(.*) ]]; then
-        var_name="${BASH_REMATCH[1]}"
-        var_value="${BASH_REMATCH[2]}"
-        # Assign the value to the corresponding variable
-        declare "$var_name=$var_value"
+    # UnknownHost (DNS/connection issues)
+    grep -qi "Could not resolve host" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "Couldn't connect to server" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "Connection timed out" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "Connection refused" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+
+    # BadCert (SSL certificate problems)
+    grep -qi "SSL certificate problem" "$logPath" && { echo "$STATUS_BAD_CERT"; return; }
+
+    # Failed (other errors)
+    grep -qi "returned error" "$logPath" && { echo "$STATUS_FAILED"; return; }
+
+    # Fallback: anything else is a generic failure
+    echo "$STATUS_FAILED"
+}
+
+# 0. Register the termination handler
+trap on_term TERM INT
+
+# 1. Initialize the log file
+> "$LOG_FILE"
+
+# 2. Check if the args file exists
+if [ ! -f "$ARGS_FILE" ]; then
+    echo "Error: $ARGS_FILE not found"
+    # Args are missing, so we can't populate SourceFile/DestDir reliably.
+    publish_progress "" "" "$STATUS_INVALID" 0
+    exit 1
+fi
+
+# 3. Get the arguments from the args file
+serverAddress="$(get_arg serverAddress)"
+sourceFile="$(get_arg sourceFile)"
+destDir="$(get_arg destDir)"
+protocol="$(get_arg protocol)"
+filename=""
+if [ -n "$sourceFile" ]; then
+    filename="$(basename "$sourceFile")"
+fi
+
+# 4. Validate args are present (empty => Invalid)
+if [ -z "$serverAddress" ] || [ -z "$sourceFile" ] || [ -z "$destDir" ] || [ -z "$protocol" ] || [ -z "$filename" ]; then
+    publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
+    exit 1
+fi
+
+# - protocol: must be HTTP or HTTPS
+if [[ "$protocol" != "HTTP" && "$protocol" != "HTTPS" ]]; then
+    echo "Invalid protocol: $protocol (must be HTTP or HTTPS)"
+    publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
+    exit 1
+fi
+
+# - filename: conservative charset, no '.'/'..', no leading '-'
+if [[ "$filename" == "." || "$filename" == ".." || "$filename" == -* || ! "$filename" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]; then
+    echo "Invalid filename: $filename"
+    publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
+    exit 1
+fi
+
+# - destDir: must be absolute (if not special device), no whitespace/control chars, no path traversal, safe charset
+if [[ ! "$destDir" =~ ^/dev/ ]]; then
+    # Regular path validation for non-device paths
+    if [[ "$destDir" != /* || "$destDir" =~ [[:space:]] || "$destDir" =~ [[:cntrl:]] || "$destDir" == ".." || "$destDir" == "../"* || "$destDir" == *"/../"* || "$destDir" == *"/.." || ! "$destDir" =~ ^/[A-Za-z0-9/._+-]+$ ]]; then
+        echo "Invalid destDir: $destDir"
+        publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
+        exit 1
     fi
-done <<< "$cmd_content"
-
-# Check if any required variable is empty
-if [ -z "$serverAddress" ] || [ -z "$sourceFile" ] || [ -z "$destDir" ] || [ -z "$protocol" ];
-then
-    echo "One or more required variables are empty"
-    update_dbus_properties "$sourceFile" "$destDir" "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid" 0
-    exit 0
 fi
 
-filename=$(basename "$sourceFile")
-
-if [[ ! $filename =~ ^[a-zA-Z0-9_.-]+$ ]]; then
-   echo "Invalid characters in filename: $filename Please provide a valid filename."
-   update_dbus_properties "$sourceFile" "$destDir" "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid" 0
-   exit 0
-fi
-
-if [[ ! $destDir =~ ^[a-zA-Z0-9_./-]+$ ]]; then
-   echo "Invalid characters in destDir: $destDir. Please provide a valid path."
-   update_dbus_properties "$sourceFile" "$destDir" "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid" 0
-   exit 0
-fi
-
+# 5. Determine output path based on destDir type
+outputPath=""
 if [ -d "$destDir" ]; then
-    outputOption="-o $destDir/$filename"
+    outputPath="$destDir/$filename"
 else
-    if [[ ( -f "$destDir" ) || (( -c "$destDir") &&  ("$destDir" == *'rshim'* )) ]]; then
-        outputOption="-o $destDir"
+    if [[ -f "$destDir" ]] || [[ -c "$destDir" ]]; then
+        outputPath="$destDir"
     else
         echo "Invalid destDir: $destDir. Please provide a valid path."
-        update_dbus_properties "$sourceFile" "$destDir" "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid" 0
-        exit 0
+        publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
+        exit 1
     fi
 fi
 
-# Save original file descriptors
-exec 3<&0  # Save stdin to file descriptor 3
-exec 4>&1  # Save stdout to file descriptor 4
+# 6. Launch curl command
+curl_options=(
+    -v
+    -fL
+    --progress-bar
+    -w '%{json}\n'
+)
 
-# Run curl in the background and redirect its output to the log file
-totalTimeout=2700  # seconds
-
-if [[ $protocol == "HTTP" ]]; then
-    # shellcheck disable=SC2086 — $outputOption is intentionally word-split (-o path)
-    curl -vlf --progress-bar --max-time "$totalTimeout" -w '%{json}\n' \
-        $outputOption "http://${serverAddress}/${sourceFile}" >> "$logFile" 2>&1 &
+urlScheme="http"
+if [[ "$protocol" == "HTTPS" ]]; then
+    curl_options+=(--capath /etc/ssl/certs/authority)
+    urlScheme="https"
 fi
+url="${urlScheme}://$serverAddress/$sourceFile"
 
-if [[ $protocol == "HTTPS" ]]; then
-    # shellcheck disable=SC2086 — $outputOption is intentionally word-split (-o path)
-    curl -vlf --progress-bar --max-time "$totalTimeout" -w '%{json}\n' \
-        --capath /etc/ssl/certs/authority \
-        $outputOption "https://${serverAddress}/${sourceFile}" >> "$logFile" 2>&1 &
-fi
+curl "${curl_options[@]}" -o "$outputPath" "$url" >>"$LOG_FILE" 2>&1 < /dev/null &
+curl_pid=$!
 
-curlPID=$! # Store the PID of the curl process
+# 7. Publish Started immediately
+publish_progress "$sourceFile" "$destDir" "$STATUS_STARTED" 0
 
-# Wait for status indications in the log file
-timeout=10  # seconds
-intervals=0.1 # check the log file every 100 miliseconds
+# 8. Wait + monitor progress + map outcome
+while kill -0 "$curl_pid" 2>/dev/null; do
+    # Update progress periodically
+    progress=$(get_progress "$LOG_FILE")
+    dbus_set Status s "$STATUS_INPROGRESS"
+    dbus_set Progress y "$progress"
 
-# Set start and end times
-startTime=$(date +%s)
-endTime=$((startTime + timeout))
-
-# Run a loop until the end time is reached
-downloadStarted=false
-downloadStatus=""
-while true; do
-    if grep -qi "No such file or directory" "$logFile"; then
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
-        break
-    fi
-    if grep -qi "Could not resolve host" "$logFile"; then
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.UnknownHost"
-        break
-    fi
-    if grep -qi "Couldn't connect to server" "$logFile"; then
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.UnknownHost"
-        break
-    fi
-    if grep -qi "404 Not Found" "$logFile"; then
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
-        break
-    fi
-    if grep -qi "SSL certificate problem" "$logFile"; then
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.BadCert"
-        break
-    fi
-    # Case 1: servers that send Content-Length (Most production-ready web servers)
-    if grep -qi "Content-Length" "$logFile"; then
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Started"
-        downloadStarted=true
-        break
-    fi
-    # Case 2: HTTP/1.0 / simple servers (e.g. openssl s_server -WWW) with no Content-Length
-    # Search for status line such as "< HTTP/1.0 200 ok"
-    if grep -qiE "< HTTP/[0-9.]+ 2[0-9][0-9]" "$logFile"; then
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Started"
-        downloadStarted=true
-        break
-    fi
-
-    # Check if end time has been reached
-    currentTime=$(date +%s)
-    if [ "$currentTime" -ge "$endTime" ]; then
-        echo "CURL process has timed out. Killing it."
-        kill "$curlPID"
-        wait "$curlPID"  # Wait for the process to finish cleaning up
-        break
-    fi
-
-    sleep "$intervals"
+    # Avoid adding up-to-PROGRESS_INTERVAL latency after curl finishes.
+    # Still publish progress at most once per PROGRESS_INTERVAL.
+    for _ in $(seq 1 "$PROGRESS_INTERVAL"); do
+        kill -0 "$curl_pid" 2>/dev/null || break
+        sleep 1
+    done
 done
 
-if [ -z "$downloadStatus" ]; then
-    downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
+# Get curl exit code (wait returns immediately if process already exited)
+wait "$curl_pid"
+curl_rc=$?
+
+# Map outcome based on curl exit code and log
+if [ "$curl_rc" -eq 0 ] && grep -qi "\"exitcode\":0" "$LOG_FILE"; then
+    downloadStatus="$STATUS_COMPLETED"
+    progress=$(get_progress "$LOG_FILE")
+    # If we never got a 100% progress line (common with s_server), force it now.
+    [ "$progress" -lt 100 ] && progress=100
+else
+    # Classify the failure from the log (404, DNS, SSL, etc.)
+    downloadStatus="$(classify_failure_from_log "$LOG_FILE")"
+    # Align with scp-transfer: once the transfer attempt is done, publish 100% even on failure.
+    progress=100
 fi
 
-# Set DownloadStatus properties
-update_dbus_properties "$sourceFile" "$destDir" "$downloadStatus" 0
+# 9. Publish final status
+dbus_set Status s "$downloadStatus"
+dbus_set Progress y "$progress"
 
-# Restore original file descriptors
-exec 0<&3  # Restore stdin from file descriptor 3
-exec 1>&4  # Restore stdout from file descriptor 4
-
-# Check if downloadStarted is true
-if [ "$downloadStarted" = true ]; then
-    # Wait for the curl process to complete and get its exit status
-    timeout=$totalTimeout  # seconds
-    intervals=30 # check the log file every 60 seconds
-    startTime=$(date +%s)
-    endTime=$((startTime + timeout))
-    downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.InProgress"
-
-    while true; do
-        if grep -qi "returned error: 404" "$logFile"; then
-            downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
-            update_dbus_properties "$sourceFile" "$destDir" "$downloadStatus" 0
-            break
-        fi
-
-        if grep -qi "returned error" "$logFile"; then
-            downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Failed"
-            update_dbus_properties "$sourceFile" "$destDir" "$downloadStatus" 0
-            break
-        fi
-
-        # Check for "exitcode" in the log.
-        # This guarantees curl has finished writing the JSON report.
-        if grep -qi "\"exitcode\"" "$logFile"; then
-            # Parse curl's exit code from the JSON line
-            exitcode=$(grep -o '"exitcode":[0-9]*' "$logFile" | tail -1 | cut -d: -f2)
-
-            get_progress "$logFile"
-            progress=$?
-
-            # Ensure exitcode is not empty and equals 0
-            if [ -n "$exitcode" ] && [ "$exitcode" -eq 0 ]; then
-                echo "Curl exitcode=0 (success)"
-                downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Completed"
-                # If we never got a 100% progress line (common with s_server), force it now.
-                progress=100
-            else
-                echo "Curl exitcode=$exitcode (failure)"
-                downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Failed"
-            fi
-            update_dbus_properties "$sourceFile" "$destDir" "$downloadStatus" $progress
-            break
-        fi
-
-        # Check current progress
-        get_progress "$logFile"
-        progress=$?
-
-        echo "DownloadStatus=$downloadStatus Progress=$progress"
-
-        update_dbus_properties "$sourceFile" "$destDir" "$downloadStatus" "$progress"
-
-        # Check if end time has been reached
-        currentTime=$(date +%s)
-        if [ "$currentTime" -ge "$endTime" ]; then
-            echo "CURL download process has timed out. Killing it."
-            kill "$curlPID"
-            wait "$curlPID"  # Wait for the process to finish cleaning up
-            break
-        fi
-
-        sleep "$intervals"
-    done
-
-    if [ $downloadStatus == "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Completed" ]; then
-        echo "Download completed"
-    else
-        downloadStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Failed"
-        update_dbus_properties "$sourceFile" "$destDir" "$downloadStatus" 0
-        echo "Download failed!!!"
-    fi
+# 10. Cleanup: keep log on failure
+if [ "$downloadStatus" = "$STATUS_COMPLETED" ]; then
+    rm -f "$LOG_FILE"
 fi
-
-# Remove log and arg files
-rm "$logFile" "$argsFile"
+rm -f "$ARGS_FILE"
