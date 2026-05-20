@@ -238,7 +238,7 @@ if [ "$contentLength" -ne 0 ]; then
     echo "Content length: $contentLength, allowed download size: $allowed_download_size"
     if [ "$allowed_download_size" -lt "$contentLength" ]; then
         echo "Error: Insufficient available space for download"
-        publish_progress "$sourceFile" "$destDir" "$STATUS_FAILED" 0
+        publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
         exit 1
     fi
 fi
