@@ -32,6 +32,8 @@ readonly STATUS_FAILED="$STATUS_PREFIX.Failed"
 readonly STATUS_INVALID="$STATUS_PREFIX.Invalid"
 readonly STATUS_UNKNOWN_HOST="$STATUS_PREFIX.UnknownHost"
 readonly STATUS_BAD_CERT="$STATUS_PREFIX.BadCert"
+# Presigned URLs may include query strings in the basename (e.g. S3 ?X-Amz-...&...=%2F...)
+readonly FILENAME_PATTERN='^[A-Za-z0-9_][A-Za-z0-9._+%&?=-]*$'
 
 # function to set a single D-Bus property
 dbus_set() {
@@ -117,6 +119,76 @@ get_allowed_download_size() {
     echo $((available_bytes + outputPath_size))
 }
 
+# Return 0 when serverHost is a loopback, link-local, or otherwise blocked target.
+is_blocked_server_host() {
+    local host="$1"
+
+    [[ "$host" =~ ^(localhost|ip6-localhost|ip6-loopback)$ ]] && return 0
+    [[ "$host" =~ ^127\. ]] && return 0
+    [[ "$host" =~ ^0\.0\.0\.0$ ]] && return 0
+    [[ "$host" =~ ^169\.254\. ]] && return 0
+    [[ "$host" =~ ^::ffff:127\. ]] && return 0
+    # Match ::ffff:7fXX:YYYY for full 127.0.0.0/8 range in hex notation
+    [[ "$host" =~ ^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$ ]] && return 0
+    [[ "$host" =~ ^fe[89ab][0-9a-f] ]] && return 0
+
+    # IPv6 loopback is ::1, but the same address can be written in expanded form
+    # (e.g. 0:0:0:0:0:0:0:1). A literal ^::1$ check misses those SSRF bypasses.
+    # Pure IPv6 only (no dots); IPv4-mapped forms are handled above.
+    # Strip colons: loopback leaves only zero digits and a final 1.
+    if [[ "$host" == *:* && "$host" != *.* ]]; then
+        local digits="${host//:/}"
+        [[ "$digits" =~ ^0*1$ ]] && return 0
+    fi
+
+    return 1
+}
+
+# Parse serverAddress into a canonical hostname for SSRF checks.
+# Does not decide allow/block — that is is_blocked_server_host().
+# Accepts host, host:port, [ipv6], and [ipv6]:port. Prints the host on success.
+normalize_server_host() {
+    local address="$1"
+    local host="$address"
+
+    # serverAddress must be an authority only (no path, query, or fragment).
+    if [[ "$host" =~ [\ /?#] ]]; then
+        echo "Invalid serverAddress: $address (invalid authority format)"
+        return 1
+    fi
+
+    # Close user@host bypasses (e.g. user@127.0.0.1).
+    if [[ "$host" == *@* ]]; then
+        host="${host##*@}"
+    fi
+
+    # Strip :port and IPv6 brackets: [2001:db8::1]:8080 -> 2001:db8::1, 10.0.0.1:8080 -> 10.0.0.1.
+    if [[ "$host" =~ ^\[(.*)\](:[0-9]+)?$ ]]; then
+        host="${BASH_REMATCH[1]}"
+    elif [[ "$host" =~ ^([^:]+):[0-9]+$ ]]; then
+        host="${BASH_REMATCH[1]}"
+    fi
+
+    # Drop IPv6 zone suffix (fe80::1%eth0 -> fe80::1).
+    if [[ "$host" == *%* ]]; then
+        host="${host%%\%*}"
+    fi
+
+    # Case and trailing-dot normalization (Localhost. -> localhost).
+    host="${host,,}"
+    while [[ "$host" == *. ]]; do
+        host="${host%.}"
+    done
+
+    if [[ -z "$host" ]]; then
+        echo "Invalid serverAddress: $address (empty host)"
+        return 1
+    fi
+
+    printf '%s' "$host"
+    return 0
+}
+
 # function to classify the failure from the log file
 classify_failure_from_log() {
     local logPath="$1"
@@ -185,8 +257,24 @@ if [[ "$protocol" != "HTTP" && "$protocol" != "HTTPS" ]]; then
     exit 1
 fi
 
-# - filename: conservative charset, no '.'/'..', no leading '-'
-if [[ "$filename" == "." || "$filename" == ".." || "$filename" == -* || ! "$filename" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]; then
+
+# Block loopback and link-local serverAddress values (SSRF protection).
+# normalize_server_host() accepts host, host:port, [ipv6], and [ipv6]:port forms.
+if ! serverHost="$(normalize_server_host "$serverAddress")"; then
+    echo "$serverHost"
+    publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
+    exit 1
+fi
+
+if is_blocked_server_host "$serverHost"; then
+    echo "Invalid serverAddress: $serverAddress (loopback/link-local not allowed)"
+    publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
+    exit 1
+fi
+
+# Basename is used literally in the output path; curl does not URL-decode it.
+# - filename: conservative charset, no '.'/'..'
+if [[ "$filename" == "." || "$filename" == ".." || ! "$filename" =~ $FILENAME_PATTERN ]]; then
     echo "Invalid filename: $filename"
     publish_progress "$sourceFile" "$destDir" "$STATUS_INVALID" 0
     exit 1
@@ -243,7 +331,8 @@ if [ "$contentLength" -ne 0 ]; then
     fi
 fi
 
-curl "${curl_options[@]}" -o "$outputPath" "$url" >>"$LOG_FILE" 2>&1 < /dev/null &
+# -- separates options from arguments, to prevent url starting with - being treated as an option
+curl "${curl_options[@]}" -o "$outputPath" -- "$url" >>"$LOG_FILE" 2>&1 < /dev/null &
 curl_pid=$!
 
 # 8. Publish Started immediately
