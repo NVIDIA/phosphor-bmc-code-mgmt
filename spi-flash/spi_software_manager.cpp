@@ -1,30 +1,31 @@
-#include "bios_software_manager.hpp"
+#include "spi_software_manager.hpp"
 
 #include "common/include/dbus_helper.hpp"
-#include "common/include/software_manager.hpp"
-#include "spi_device.hpp"
+#include "spi_factory.hpp"
 
-#include <gpiod.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <sdbusplus/async.hpp>
-#include <sdbusplus/bus.hpp>
-#include <xyz/openbmc_project/ObjectMapper/client.hpp>
 
-using namespace phosphor::software;
+#include <exception>
 
 PHOSPHOR_LOG2_USING;
 
-BIOSSoftwareManager::BIOSSoftwareManager(sdbusplus::async::context& ctx,
-                                         bool isDryRun) :
-    SoftwareManager(ctx, configTypeBIOS), dryRun(isDryRun)
+namespace phosphor::software::manager
+{
+
+SPISoftwareManager::SPISoftwareManager(sdbusplus::async::context& ctx,
+                                       bool isDryRun) :
+    SoftwareManager(ctx, "SPIFlash"), dryRun(isDryRun)
 {}
 
-sdbusplus::async::task<bool> BIOSSoftwareManager::initDevice(
+sdbusplus::async::task<bool> SPISoftwareManager::initDevice(
     const std::string& service, const sdbusplus::object_path& path,
     SoftwareConfig& config)
 {
     std::string configIface =
         "xyz.openbmc_project.Configuration." + config.configType;
+
+    const std::string& chipType = config.configType;
 
     std::optional<uint64_t> spiControllerIndex =
         co_await dbusGetRequiredProperty<uint64_t>(
@@ -44,17 +45,6 @@ sdbusplus::async::task<bool> BIOSSoftwareManager::initDevice(
     {
         error("Missing property: SPIDeviceIndex");
         co_return false;
-    }
-
-    enum FlashTool tool = flashToolNone;
-
-    if (config.configType == "IntelSPIFlash")
-    {
-        tool = flashToolFlashrom;
-    }
-    else if (config.configType == "SPIFlash")
-    {
-        tool = flashToolFlashcp;
     }
 
     const std::string configIfaceMux = configIface + ".MuxOutputs";
@@ -83,38 +73,80 @@ sdbusplus::async::task<bool> BIOSSoftwareManager::initDevice(
         values.push_back((polarity == "High") ? 1 : 0);
     }
 
-    enum FlashLayout layout = flashLayoutFlat;
-
     debug("SPI device: {INDEX1}:{INDEX2}", "INDEX1", spiControllerIndex.value(),
           "INDEX2", spiDeviceIndex.value());
 
-    std::unique_ptr<SPIDevice> spiDevice;
-    try
+    auto spiDevice = SPIFactory::instance().create(
+        chipType, ctx, spiControllerIndex.value(), spiDeviceIndex.value(),
+        dryRun, names, values, config, this);
+
+    if (spiDevice == nullptr)
     {
-        spiDevice = std::make_unique<SPIDevice>(
-            ctx, spiControllerIndex.value(), spiDeviceIndex.value(), dryRun,
-            names, values, config, this, layout, tool);
-    }
-    catch (std::exception& e)
-    {
+        error("Unsupported SPI device type: {TYPE}", "TYPE", chipType);
         co_return false;
     }
 
-    std::unique_ptr<Software> software =
-        std::make_unique<Software>(ctx, *spiDevice);
+    std::string version = spiDevice->getVersion();
+    std::unique_ptr<Software> software;
+    try
+    {
+        software = std::make_unique<Software>(ctx, *spiDevice);
+    }
+    catch (const std::exception& e)
+    {
+        error("Failed to create software object for SPI device: {ERROR}",
+              "ERROR", e);
+        co_return false;
+    }
+    software->setVersion(version, SoftwareVersion::VersionPurpose::Host);
 
-    // enable this software to be updated
     std::set<RequestedApplyTimes> allowedApplyTimes = {
         RequestedApplyTimes::Immediate, RequestedApplyTimes::OnReset};
-
     software->enableUpdate(allowedApplyTimes);
 
     spiDevice->softwareCurrent = std::move(software);
 
-    spiDevice->softwareCurrent->setVersion(
-        SPIDevice::getVersion(), SoftwareVersion::VersionPurpose::Host);
-
-    devices.insert({config.objectPath, std::move(spiDevice)});
+    devices.emplace(config.objectPath, std::move(spiDevice));
 
     co_return true;
+}
+
+void SPISoftwareManager::start()
+{
+    std::vector<std::string> configIntfs;
+
+    auto configs = SPIFactory::instance().getConfigInterfaceNames();
+    configIntfs.reserve(configs.size());
+    for (const auto& config : configs)
+    {
+        configIntfs.push_back("xyz.openbmc_project.Configuration." + config);
+    }
+
+    ctx.spawn(initDevices(configIntfs));
+    ctx.run();
+}
+
+} // namespace phosphor::software::manager
+
+int main(int argc, char* argv[])
+{
+    bool dryRun = false;
+
+    for (int i = 1; i < argc; i++)
+    {
+        std::string arg = std::string(argv[i]);
+        if (arg == "--dryrun")
+        {
+            dryRun = true;
+        }
+    }
+
+    sdbusplus::async::context ctx;
+
+    phosphor::software::manager::SPISoftwareManager spiSoftwareManager(
+        ctx, dryRun);
+
+    spiSoftwareManager.start();
+
+    return 0;
 }
