@@ -210,8 +210,9 @@ classify_failure_from_log() {
     grep -qi "Connection timed out" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
     grep -qi "Connection refused" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
 
-    # BadCert (SSL certificate problems)
-    grep -qi "SSL certificate problem" "$logPath" && { echo "$STATUS_BAD_CERT"; return; }
+    # BadCert (SSL certificate problems, incl. SAN/hostname mismatch,
+    # which curl words differently)
+    grep -qiE "SSL certificate problem|no alternative certificate subject name matches|certificate subject name .* does not match" "$logPath" && { echo "$STATUS_BAD_CERT"; return; }
 
     # Failed (other errors)
     grep -qi "returned error" "$logPath" && { echo "$STATUS_FAILED"; return; }
