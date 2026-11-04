@@ -13,6 +13,8 @@
 #include <xyz/openbmc_project/Inventory/Decorator/Asset/server.hpp>
 #include <xyz/openbmc_project/Software/Settings/server.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -43,10 +45,8 @@ using SettingsInventoryEntryInherit = sdbusplus::server::object::object<
     sdbusplus::xyz::openbmc_project::Software::server::Settings>;
 using ManufacturerInherit = sdbusplus::server::object::object<
     sdbusplus::xyz::openbmc_project::Inventory::Decorator::server::Asset>;
-#ifdef OEM_NVIDIA_EMMC_SECURE_ERASE_ENABLED
 using InternalFailure =
     sdbusplus::xyz::openbmc_project::Common::Error::InternalFailure;
-#endif
 
 /**
  * @brief Manages Inventory for BMC firmware versions. This publishes the BMC
@@ -137,22 +137,13 @@ class InventoryManager :
     void reset() override
     {
         constexpr auto setFactoryResetWait = std::chrono::seconds(3);
-        // Mark the read-write partition for recreation upon reboot.
-        utils::execute("/sbin/fw_setenv", "openbmconce", "factory-reset");
-
-        // used to create a RF log upon reboot
-        utils::execute("/sbin/fw_setenv", "openbmclog", "factory-reset");
-
-        // used to clear the host interface (host side) mac address in u-boot
-        // bootargs
-        if (fs::exists("/usr/bin/nvidia_clear_hostif_mac.sh"))
-        {
-            utils::execute("/usr/bin/nvidia_clear_hostif_mac.sh");
-        }
+        armReset("factory-reset", "factory-reset");
 
         // Need to wait for env variables to complete, otherwise an immediate
         // reboot will not factory reset.
         std::this_thread::sleep_for(setFactoryResetWait);
+
+        rejectIfUpdateStarted();
 
         log<level::INFO>("BMC factory reset will take effect upon reboot.");
     }
@@ -164,26 +155,23 @@ class InventoryManager :
     void completeReset() override
     {
         constexpr auto setCompleteResetWait = std::chrono::seconds(3);
-        // Mark the read-write partition for recreation upon reboot.
-        utils::execute("/sbin/fw_setenv", "openbmconce", "complete-reset");
+        armReset("complete-reset", "logs-reset");
 
 #ifdef OEM_NVIDIA_HMC_EMMC_ENABLED
-        completeReset_utils::checkAndSetEmmcLoggingErase();
-#endif
-
-        // used to create a RF log upon reboot
-        utils::execute("/sbin/fw_setenv", "openbmclog", "logs-reset");
-
-        // used to clear the host interface (host side) mac address in u-boot
-        // bootargs
-        if (fs::exists("/usr/bin/nvidia_clear_hostif_mac.sh"))
+        if (!completeReset_utils::checkAndSetEmmcLoggingErase())
         {
-            utils::execute("/usr/bin/nvidia_clear_hostif_mac.sh");
+            log<level::ERR>(
+                "Failed to arm eMMC log erase, disarming complete reset.");
+            disarmReset();
+            throw InternalFailure();
         }
+#endif
 
         // Need to wait for env variables to complete, otherwise an immediate
         // reboot will not factory reset.
         std::this_thread::sleep_for(setCompleteResetWait);
+
+        rejectIfUpdateStarted();
 
         log<level::INFO>("BMC complete reset will take effect upon reboot.");
     }
@@ -208,6 +196,150 @@ class InventoryManager :
 #endif
 
   private:
+    void armReset(const char* onceValue, const char* logValue)
+    {
+        if (utils::isFirmwareUpdating(bus))
+        {
+            log<level::ERR>("BMC reset rejected, firmware update in progress "
+                            "or update state unknown.");
+            throw InternalFailure();
+        }
+
+        // used to clear the host interface (host side) mac address in u-boot
+        // bootargs
+        if (fs::exists("/usr/bin/nvidia_clear_hostif_mac.sh"))
+        {
+            runOrThrow("/usr/bin/nvidia_clear_hostif_mac.sh");
+        }
+
+        // A reset armed earlier and not yet rebooted into owns this
+        // value, so a failure below has to restore it rather than clear it.
+        const std::string previousLog = readEnv("openbmclog");
+
+        // used to create a RF log upon reboot
+        runOrThrow("/sbin/fw_setenv", "openbmclog", logValue);
+
+        // Mark the read-write partition for recreation upon reboot. This is
+        // the arming step, so it runs last and nothing is armed if an
+        // earlier step failed.
+        try
+        {
+            runOrThrow("/sbin/fw_setenv", "openbmconce", onceValue);
+        }
+        catch (...)
+        {
+            auto [rc, output] =
+                previousLog.empty()
+                    ? utils::execute("/sbin/fw_setenv", "openbmclog")
+                    : utils::execute("/sbin/fw_setenv", "openbmclog",
+                                     previousLog.c_str());
+            if (rc != 0)
+            {
+                log<level::ERR>("Reset log left armed; clear by hand.",
+                                entry("VARS=%s", "openbmclog"),
+                                entry("STATUS=%d", rc));
+            }
+            throw;
+        }
+    }
+
+    /** @brief Reject the reset if an update started while it was armed.
+     *
+     * The caller runs this after its settle wait, so an update that began
+     * anywhere between the first check and the reboot request is caught. Its
+     * reboot would be refused, leaving the reset armed for an unrelated one.
+     */
+    void rejectIfUpdateStarted()
+    {
+        if (!utils::isFirmwareUpdating(bus))
+        {
+            return;
+        }
+
+        log<level::ERR>("Firmware update started during reset, disarming.");
+        disarmReset();
+        throw InternalFailure();
+    }
+
+    /** @brief Read a u-boot variable; empty when unset or unreadable. */
+    static std::string readEnv(const char* variable)
+    {
+        auto [rc, output] = utils::execute("/sbin/fw_printenv", variable);
+        const std::string prefix = std::string(variable) + "=";
+        if (rc != 0 || !output.starts_with(prefix))
+        {
+            return {};
+        }
+
+        std::string value = output.substr(prefix.size());
+        while (!value.empty() && (value.back() == '\n' || value.back() == '\r'))
+        {
+            value.pop_back();
+        }
+
+        // utils::execute builds a shell command line, so a value is only
+        // handed back to it when it cannot carry anything but itself.
+        const auto safe = [](char c) {
+            return (std::isalnum(static_cast<unsigned char>(c)) != 0) ||
+                   c == '-' || c == '_' || c == '.';
+        };
+        if (!std::ranges::all_of(value, safe))
+        {
+            return {};
+        }
+
+        return value;
+    }
+
+    /** @brief Clear both reset flags, and name any that are still set.
+     *
+     * A failed clear cannot be recovered in process, so the operator has to
+     * be told which variable survived rather than a fixed guess.
+     */
+    static void disarmReset()
+    {
+        std::string stillSet;
+        for (const auto* variable : {
+                 "openbmconce",
+                 "openbmclog",
+#ifdef OEM_NVIDIA_HMC_EMMC_ENABLED
+                 "emmc_secure_erase_partition",
+#endif
+             })
+        {
+            auto [rc, output] = utils::execute("/sbin/fw_setenv", variable);
+            if (rc != 0)
+            {
+                if (!stillSet.empty())
+                {
+                    stillSet += " ";
+                }
+                stillSet += variable;
+                log<level::ERR>("Failed to disarm reset variable.",
+                                entry("VAR=%s", variable),
+                                entry("STATUS=%d", rc));
+            }
+        }
+
+        if (!stillSet.empty())
+        {
+            log<level::ERR>("Reset left armed; clear by hand.",
+                            entry("VARS=%s", stillSet.c_str()));
+        }
+    }
+
+    template <typename... Arg>
+    static void runOrThrow(const char* path, Arg&&... args)
+    {
+        auto [rc, output] = utils::execute(path, std::forward<Arg>(args)...);
+        if (rc != 0)
+        {
+            log<level::ERR>("Command failed during reset.",
+                            entry("CMD=%s", path), entry("STATUS=%d", rc));
+            throw InternalFailure();
+        }
+    }
+
     std::unique_ptr<VersionInventoryEntry> versionPtr;
 
     sdbusplus::bus::bus& bus;

@@ -77,6 +77,15 @@ void setProperty(sdbusplus::bus_t& bus, const std::string& objectPath,
 void mergeFiles(const std::vector<std::string>& srcFiles,
                 const std::string& dstFile);
 
+/**
+ * @brief Check whether a firmware update is in progress
+ *
+ * @param[in] bus - bus handler
+ * @return true if any object implements ActivationBlocksTransition, or if
+ *         the update state could not be determined
+ **/
+bool isFirmwareUpdating(sdbusplus::bus_t& bus);
+
 #ifdef NVIDIA_SECURE_BOOT
 bool checkCECExist();
 #endif

@@ -141,4 +141,37 @@ std::pair<int, std::string> executeCmd(char** args)
 
 } // namespace internal
 
+bool isFirmwareUpdating(sdbusplus::bus_t& bus)
+{
+    auto method = bus.new_method_call(MAPPER_BUSNAME, MAPPER_PATH,
+                                      MAPPER_INTERFACE, "GetSubTreePaths");
+    method.append(
+        "/", 0,
+        std::vector<std::string>(
+            {"xyz.openbmc_project.Software.ActivationBlocksTransition"}));
+
+    std::vector<std::string> response;
+
+    constexpr auto mapperTimeout = std::chrono::seconds(5);
+
+    try
+    {
+        auto reply = bus.call(method, mapperTimeout);
+        reply.read(response);
+    }
+    catch (const sdbusplus::exception_t& e)
+    {
+        error("Error in mapper call for ActivationBlocksTransition: {ERROR}",
+              "ERROR", e);
+        return true;
+    }
+
+    for (const auto& path : response)
+    {
+        error("Firmware update in progress, blocked by {PATH}", "PATH", path);
+    }
+
+    return !response.empty();
+}
+
 } // namespace utils
