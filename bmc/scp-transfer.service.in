@@ -5,3 +5,8 @@ Description=SCP Transfer Service
 Type=oneshot
 RemainAfterExit=no
 ExecStart=/usr/bin/scp-transfer
+# Bound the transfer so it can't hang forever, but allow enough time for large images.
+# systemd will send SIGTERM on TimeoutStartSec expiry, then SIGKILL after TimeoutStopSec.
+TimeoutStartSec=90min
+TimeoutStopSec=30s
+KillSignal=SIGTERM

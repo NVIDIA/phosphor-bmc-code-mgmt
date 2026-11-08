@@ -1,153 +1,161 @@
 #!/bin/bash
-# SCP Transfer Script
-# This script facilitates file transfers using SCP (Secure Copy Protocol).
-# It reads configuration details from an args file, initiates the transfer,
-# monitors the progress, and updates the transfer status.
+# This script is used to transfer a file via SCP.
+# Steps:
+# 1. Initialize the log file
+# 2. Read the 4 required args from /tmp/scp.args
+#    Args format:
+#    serverAddress=<address> The server address to transfer the file from (e.g. 192.168.1.100)
+#    username=<username> The username to authenticate the file transfer (e.g. root)
+#    sourceFilePath=<source_file> The source file path on the remote server (e.g. /home/root/image.bin)
+#    target=<target_dir> The target directory (local path) to apply the image (e.g. /tmp/image.bin)
+# 3. Validate args are present (empty => Invalid)
+# 4. Publish Started immediately
+# 5. Launch scp
+# 6. Wait + map outcome
+# 7. Publish final status By updating Download service properties
+# 8. Cleanup: keep log on failure
 
-# Args File Format:
-#   serverAddress=<address>
-#   username=<username>
-#   sourceFilePath=<source_path>
-#   target=<target_path>
+readonly LOG_FILE="/tmp/scp.log"
+readonly ARGS_FILE="/tmp/scp.args"
 
-# Function to update DBus properties
-update_dbus_properties() {
-    local filename="$1"
-    local target="$2"
-    local transferStatus="$3"
+readonly DL_SERVICE="xyz.openbmc_project.Software.Download"
+readonly DL_OBJ="/xyz/openbmc_project/software"
+readonly DL_IFACE="xyz.openbmc_project.Common.DownloadProgress"
 
-    echo "Filename: $filename  Target: $target  Status: $transferStatus"
+readonly STATUS_PREFIX="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus"
+readonly STATUS_STARTED="$STATUS_PREFIX.Started"
+readonly STATUS_COMPLETED="$STATUS_PREFIX.Completed"
+readonly STATUS_FAILED="$STATUS_PREFIX.Failed"
+readonly STATUS_INVALID="$STATUS_PREFIX.Invalid"
+readonly STATUS_UNKNOWN_HOST="$STATUS_PREFIX.UnknownHost"
+readonly STATUS_UNAUTHORIZED="$STATUS_PREFIX.UnauthorizedClient"
 
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress SourceFile s "$filename"
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress DestDir s "$target"
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress Status s "$transferStatus"
+# function to set a single D-Bus property
+dbus_set() {
+    if ! busctl set-property "$DL_SERVICE" "$DL_OBJ" "$DL_IFACE" "$1" "$2" "$3"; then
+        echo "Error: busctl set-property failed for $DL_SERVICE $DL_OBJ $DL_IFACE $1 ($2) = $3" >&2
+        return 1
+    fi
 }
 
-log_file="/tmp/scp.log"
-args_file="/tmp/scp.args"
+# If systemd stops this unit publish Failed and exit.
+on_term() {
+    dbus_set Status s "$STATUS_FAILED"
+    dbus_set Progress y 100
+    rm -f "$ARGS_FILE"
+    exit 1
+}
 
-# Read the cmd_content from args_file
-cmd_content=$(cat "$args_file")
+# function to get an argument from the args file
+get_arg() { grep "^$1=" "$ARGS_FILE" | head -n 1 | cut -d= -f2-; }
 
-# Create a log_file
-> "$log_file"
+# function to publish the progress
+publish_progress() {
+    local filename="$1" target="$2" status="$3" progress="$4"
+    dbus_set SourceFile s "$filename"
+    dbus_set DestDir s "$target"
+    dbus_set Status s "$status"
+    dbus_set Progress y "$progress"
+}
 
-# Read the content by line
-while IFS= read -r line; do
-    # Extract variable name and value using pattern matching
-    if [[ $line =~ ([a-zA-Z_][a-zA-Z0-9_]*)=(.*) ]]; then
-        var_name="${BASH_REMATCH[1]}"
-        var_value="${BASH_REMATCH[2]}"
-        # Assign the value to the corresponding variable
-        declare "$var_name=$var_value"
-    fi
-done <<< "$cmd_content"
+# function to classify the failure from the log file
+classify_failure_from_log() {
+    local logPath="$1"
 
-# Check if any required variable is empty
-if [ -z "$serverAddress" ] || [ -z "$username" ] || [ -z "$sourceFilePath" ] || [ -z "$target" ]; then
-    echo "One or more required variables are empty"
-    update_dbus_properties "$sourceFilePath" "$target" "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
-    exit 0
+    # UnknownHost (host key issues)
+    grep -qi "not in the trusted hosts file" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "didn't validate host key" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "no route to host" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "network is unreachable" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "connection timed out" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "connection refused" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "remote closed the connection" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+
+    # Unauthorized (auth failures - BatchMode specific)
+    grep -qi "no auth methods could be used" "$logPath" && { echo "$STATUS_UNAUTHORIZED"; return; }
+
+    # Invalid (bad hostname / bad remote path)
+    grep -qi "connect failed: error resolving" "$logPath" && { echo "$STATUS_INVALID"; return; }
+    grep -qi "name or service not known" "$logPath" && { echo "$STATUS_INVALID"; return; }
+    grep -qi "no such file or directory" "$logPath" && { echo "$STATUS_INVALID"; return; }
+
+    # Fallback: anything else is a generic failure
+    echo "$STATUS_FAILED"
+}
+
+# 0. Register the termination handler
+trap on_term TERM INT
+
+# 1. Initialize the log file
+> "$LOG_FILE"
+
+# 2. Check if the args file exists
+if [ ! -f "$ARGS_FILE" ]; then
+    echo "Error: $ARGS_FILE not found"
+    # Args are missing, so we can't populate SourceFile/DestDir reliably.
+    publish_progress "" "" "$STATUS_INVALID" 0
+    exit 1
 fi
 
-filename=$(basename "$sourceFilePath")
-
-if [[ ! $filename =~ ^[a-zA-Z0-9_.-]+$ ]]; then
-   echo "Invalid characters in filename: $filename Please provide a valid filename."
-   update_dbus_properties "$filename" "$target" "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
-   exit 0
+# 3. Get the arguments from the args file
+serverAddress="$(get_arg serverAddress)"
+username="$(get_arg username)"
+sourceFilePath="$(get_arg sourceFilePath)"
+target="$(get_arg target)"
+filename=""
+if [ -n "$sourceFilePath" ]; then
+    filename="$(basename "$sourceFilePath")"
 fi
 
-if [[ ! $target =~ ^[a-zA-Z0-9_./-]+$ ]]; then
-   echo "Invalid characters in target: $target. Please provide a valid path."
-   update_dbus_properties "$filename" "$target" "xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
-   exit 0
+# 4. Validate args are present (empty => Invalid)
+if [ -z "$serverAddress" ] || [ -z "$username" ] || [ -z "$sourceFilePath" ] || [ -z "$target" ] || [ -z "$filename" ]; then
+    publish_progress "$filename" "$target" "$STATUS_INVALID" 0
+    exit 1
 fi
 
-# Save original file descriptors
-exec 3<&0  # Save stdin to file descriptor 3
-exec 4>&1  # Save stdout to file descriptor 4
+# - filename: valid filename characters
+if [[ "$filename" == "." || "$filename" == ".." || "$filename" == -* || ! "$filename" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]; then
+    echo "Invalid filename: $filename"
+    publish_progress "$filename" "$target" "$STATUS_INVALID" 0
+    exit 1
+fi
 
-# Run scp in the background without eval to prevent shell injection (CWE-78).
-scp -v "${username}@${serverAddress}:${sourceFilePath}" "${target}" >> "${log_file}" 2>&1 &
+# - target: must be absolute, no whitespace/control chars, no '/../' traversal, no invalid characters
+if [[ "$target" != /* || "$target" =~ [[:space:]] || "$target" =~ [[:cntrl:]] || "$target" == ".." || "$target" == "../"* || "$target" == *"/../"* || "$target" == *"/.." || ! "$target" =~ ^/[A-Za-z0-9/._+-]+$ ]]; then
+    echo "Invalid target path: $target"
+    publish_progress "$filename" "$target" "$STATUS_INVALID" 0
+    exit 1
+fi
+
+# 5. Launch scp command
+scp_options=(
+    -v
+    -o BatchMode=yes
+    -o PasswordAuthentication=no
+)
+scp "${scp_options[@]}" "$username@$serverAddress:$sourceFilePath" "$target" >>"$LOG_FILE" 2>&1 < /dev/null &
 scp_pid=$!
 
-# Wait for status indications in the log file
-timeout=10  # seconds
-intervals=0.1 # check the log file every 100 miliseconds
+# 6. Publish Started immediately
+publish_progress "$filename" "$target" "$STATUS_STARTED" 0
 
-# Set start and end times
-start_time=$(date +%s)
-end_time=$((start_time + timeout))
+# 7. Wait + map outcome
+wait "$scp_pid"
+scp_rc=$?
 
-# Run a loop until the end time is reached
-transfer_started=false
-while true; do
-    if grep -q "Sending file modes:" "$log_file"; then
-        transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Started"
-        transfer_started=true
-        break
-    fi
-    if grep -q "password:" "$log_file"; then
-        transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.UnauthorizedClient"
-        break
-    fi
-    if grep -q "is not in the trusted hosts file" "$log_file"; then
-        transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.UnknownHost"
-        break
-    fi
-    if grep -q "host key mismatch for" "$log_file"; then
-        transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.UnknownHost"
-        break
-    fi
-    if grep -q "Connect failed: Error resolving" "$log_file"; then
-        transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
-        break
-    fi
-
-    # Check if end time has been reached
-    current_time=$(date +%s)
-    if [ "$current_time" -ge "$end_time" ]; then
-        echo "SCP process has timed out. Killing it."
-        kill "$scp_pid"
-        wait "$scp_pid"  # Wait for the process to finish cleaning up
-        break
-    fi
-
-    sleep "$intervals"
-done
-
-if [ -z "$transferStatus" ]; then
-    transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Invalid"
+if [ "$scp_rc" -eq 0 ]; then
+    transferStatus="$STATUS_COMPLETED"
+else
+    # Do NOT treat ">= 128" as signaled; classify based on log strings.
+    transferStatus="$(classify_failure_from_log "$LOG_FILE")"
 fi
 
-# Set TransferStatus properties
-update_dbus_properties "$filename" "$target" "$transferStatus"
+# 8. Publish final status
+dbus_set Status s "$transferStatus"
+dbus_set Progress y 100
 
-# Restore original file descriptors
-exec 0<&3  # Restore stdin from file descriptor 3
-exec 1>&4  # Restore stdout from file descriptor 4
-
-# Remove log and arg files
-rm "$log_file" "$args_file"
-
-# Check if transfer_started is true
-if [ "$transfer_started" = true ]; then
-    # Wait for the scp process to complete and get its exit status
-    wait "$scp_pid"
-    
-    # There is a known bug related to running Dropbear SCP from the BMC.
-    # When transferring files, the transfer may succeed, but an "Invalid Argument"
-    # error is generated at the end.
-
-    # Check if the scp process exited with a signal
-    if [ $? -ge 128 ]; then
-        transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Failed"
-        echo "Transfer failed"
-    else
-        transferStatus="xyz.openbmc_project.Common.DownloadProgress.DownloadStatus.Completed"
-        echo "Transfer completed"
-    fi
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress Status s $transferStatus
-    busctl set-property xyz.openbmc_project.Software.Download /xyz/openbmc_project/software xyz.openbmc_project.Common.DownloadProgress Progress y 100
+# 9. Cleanup: keep log on failure
+if [ "$transferStatus" = "$STATUS_COMPLETED" ]; then
+    rm -f "$LOG_FILE"
 fi
+rm -f "$ARGS_FILE"
