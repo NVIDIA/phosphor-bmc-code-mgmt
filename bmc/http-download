@@ -89,10 +89,12 @@ get_content_length() {
     local protocol="$1"
     local url="$2"
     local contentLength=0
-    local curl_options=(-sIL)
+    # No -L: a redirect is an error for the download, so the size must be the
+    # one of the URL itself.
+    local curl_options=(-sI)
     [[ "$protocol" == "HTTPS" ]] && curl_options+=(--capath /etc/ssl/certs/authority)
     # Extract the content length from the response header, if not found, return 0
-    contentLength=$(curl "${curl_options[@]}" --max-time 10 "$url" 2>/dev/null | grep -i '^Content-Length:' | tail -1 | sed 's/^Content-Length: *//;s/\r//')
+    contentLength=$(curl "${curl_options[@]}" --max-time 10 "$url" 2>/dev/null | grep -i '^Content-Length:' | tail -1 | sed 's/^[^:]*: *//;s/\r//')
     # Guard: ensure output exists and is a non-negative integer (default 0 if empty or non-numeric)
     if [[ -z "$contentLength" || ! "$contentLength" =~ ^[0-9]+$ ]]; then
         contentLength=0
@@ -225,7 +227,11 @@ classify_failure_from_log() {
 trap on_term TERM INT
 
 # 1. Initialize the log file
+# The log keeps the verbose curl output, including pre-signed URLs, and is
+# kept on failure: make sure it is private even if an older run left it
+# readable.
 > "$LOG_FILE"
+chmod 600 "$LOG_FILE"
 
 # 2. Check if the args file exists
 if [ ! -f "$ARGS_FILE" ]; then
@@ -308,9 +314,12 @@ else
 fi
 
 # 6. Launch curl command
+# --max-redirs 0: a redirect is an error. The server address check covers
+# only the first address, so curl must not be led to another host.
 curl_options=(
     -v
     -fL
+    --max-redirs 0
     --progress-bar
     -w '%{json}\n'
 )
@@ -323,7 +332,10 @@ fi
 url="${urlScheme}://$serverAddress/$sourceFile"
 
 # 7. Check that the download fits (available space + size of existing file at outputPath)
-contentLength=$(get_content_length "$protocol" "$url")
+# df does not describe a device such as rshim, so the check is for files and
+# directories only.
+contentLength=0
+[ -c "$outputPath" ] || contentLength=$(get_content_length "$protocol" "$url")
 if [ "$contentLength" -ne 0 ]; then
     allowed_download_size=$(get_allowed_download_size "$destDir" "$outputPath")
     echo "Content length: $contentLength, allowed download size: $allowed_download_size"
