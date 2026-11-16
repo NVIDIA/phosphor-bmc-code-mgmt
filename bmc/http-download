@@ -292,11 +292,13 @@ if [[ ! "$destDir" =~ ^/dev/ ]]; then
 fi
 
 # 5. Determine output path based on destDir type
+# Only a regular file or an rshim device is accepted as the target. Any other
+# character device under /dev is rejected.
 outputPath=""
 if [ -d "$destDir" ]; then
     outputPath="$destDir/$filename"
 else
-    if [[ -f "$destDir" ]] || [[ -c "$destDir" ]]; then
+    if [[ -f "$destDir" ]] || [[ -c "$destDir" && "$destDir" == *rshim* ]]; then
         outputPath="$destDir"
     else
         echo "Invalid destDir: $destDir. Please provide a valid path."
