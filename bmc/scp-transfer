@@ -65,6 +65,7 @@ classify_failure_from_log() {
     # UnknownHost (host key issues)
     grep -qi "not in the trusted hosts file" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
     grep -qi "didn't validate host key" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
+    grep -qi "host key mismatch for" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
     grep -qi "no route to host" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
     grep -qi "network is unreachable" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
     grep -qi "connection timed out" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
@@ -144,6 +145,13 @@ wait "$scp_pid"
 scp_rc=$?
 
 if [ "$scp_rc" -eq 0 ]; then
+    transferStatus="$STATUS_COMPLETED"
+elif [ "$scp_rc" -lt 128 ] && grep -q "Sending file modes:" "$LOG_FILE"; then
+    # Known bug of Dropbear scp on the BMC: the transfer succeeds, but an
+    # "Invalid argument" error at the end gives a non-zero exit code. Once the
+    # transfer has started, only an exit code of 128 or more (killed by a
+    # signal) is a failure. Failures before the transfer (authentication, host
+    # key, connection) have no "Sending file modes:" line and are classified.
     transferStatus="$STATUS_COMPLETED"
 else
     # Do NOT treat ">= 128" as signaled; classify based on log strings.
