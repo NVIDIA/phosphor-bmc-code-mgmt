@@ -191,36 +191,44 @@ normalize_server_host() {
     return 0
 }
 
-# function to classify the failure from the log file
-classify_failure_from_log() {
+# function to get the HTTP status code from the curl "-w '%{json}'" output in the log
+# (older curl names the key "http_code", newer curl also has "response_code").
+# Prints 0 if not found.
+get_http_code() {
     local logPath="$1"
+    local code
+    code=$(grep -Eo '"(http_code|response_code)": *[0-9]+' "$logPath" | tail -1 | grep -Eo '[0-9]+$')
+    echo "${code:-0}"
+}
 
-    # Failed (write / output issues)
-    # These are typically runtime/environment errors (e.g. not ready),
-    # not request parameter issues.
-    grep -qi "Failed to open the file" "$logPath" && { echo "$STATUS_FAILED"; return; }
-    grep -qi "Failure writing output" "$logPath" && { echo "$STATUS_FAILED"; return; }
+# function to classify the failure by the curl exit code (see "man curl", EXIT CODES)
+# The log is read only for the HTTP status code (see get_http_code).
+classify_failure() {
+    local curlRc="$1"
+    local logPath="$2"
 
-    # Invalid (file not found, 404, etc.)
-    grep -qi "No such file or directory" "$logPath" && { echo "$STATUS_INVALID"; return; }
-    grep -qi "404 Not Found" "$logPath" && { echo "$STATUS_INVALID"; return; }
-    grep -qi "returned error: 404" "$logPath" && { echo "$STATUS_INVALID"; return; }
-
-    # UnknownHost (DNS/connection issues)
-    grep -qi "Could not resolve host" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
-    grep -qi "Couldn't connect to server" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
-    grep -qi "Connection timed out" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
-    grep -qi "Connection refused" "$logPath" && { echo "$STATUS_UNKNOWN_HOST"; return; }
-
-    # BadCert (SSL certificate problems, incl. SAN/hostname mismatch,
-    # which curl words differently)
-    grep -qiE "SSL certificate problem|no alternative certificate subject name matches|certificate subject name .* does not match" "$logPath" && { echo "$STATUS_BAD_CERT"; return; }
-
-    # Failed (other errors)
-    grep -qi "returned error" "$logPath" && { echo "$STATUS_FAILED"; return; }
-
-    # Fallback: anything else is a generic failure
-    echo "$STATUS_FAILED"
+    case "$curlRc" in
+        # Invalid (the request itself is wrong)
+        3)          # URL malformed
+            echo "$STATUS_INVALID" ;;
+        # UnknownHost (DNS/connection issues)
+        6|7|28)     # couldn't resolve host, couldn't connect (refused), timeout
+            echo "$STATUS_UNKNOWN_HOST" ;;
+        # BadCert (server certificate not trusted / hostname mismatch; 51 is the pre-7.62 hostname mismatch)
+        51|60)
+            echo "$STATUS_BAD_CERT" ;;
+        # HTTP error (-f): curl returns 22 for every HTTP status >= 400,
+        # so the HTTP status decides: 404 (file not found) is Invalid.
+        22)
+            if [ "$(get_http_code "$logPath")" -eq 404 ]; then
+                echo "$STATUS_INVALID"
+            else
+                echo "$STATUS_FAILED"
+            fi ;;
+        # Failed: write/output issues (23) and everything else
+        *)
+            echo "$STATUS_FAILED" ;;
+    esac
 }
 
 # 0. Register the termination handler
@@ -380,7 +388,7 @@ if [ "$curl_rc" -eq 0 ] && grep -qi "\"exitcode\":0" "$LOG_FILE"; then
     [ "$progress" -lt 100 ] && progress=100
 else
     # Classify the failure from the log (404, DNS, SSL, etc.)
-    downloadStatus="$(classify_failure_from_log "$LOG_FILE")"
+    downloadStatus="$(classify_failure "$curl_rc" "$LOG_FILE")"
     # Align with scp-transfer: once the transfer attempt is done, publish 100% even on failure.
     progress=100
 fi
