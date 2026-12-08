@@ -19,12 +19,14 @@ constexpr const char* TEST_SERVER = "1.2.3.4";
 constexpr const char* TEST_USER = "root";
 constexpr const char* TEST_SOURCE = "/home/root/image.bin";
 constexpr const char* TEST_DEST = "dest.bin";
-[[maybe_unused]] constexpr const char* UNREACHABLE_IP = "192.0.2.1"; // RFC 5737 test-net-1
+[[maybe_unused]] constexpr const char* UNREACHABLE_IP =
+    "192.0.2.1"; // RFC 5737 test-net-1
 constexpr const char* CONNECTION_REFUSED_HOST =
     "127.0.0.1"; // Fast failure via connection refused
 
 // File and path constants
-[[maybe_unused]] constexpr const char* TEMP_DIR_TEMPLATE = "/tmp/scp_transfer_test_XXXXXX";
+[[maybe_unused]] constexpr const char* TEMP_DIR_TEMPLATE =
+    "/tmp/scp_transfer_test_XXXXXX";
 constexpr const char* SCRIPT_OUTPUT_FILE = "script.out";
 constexpr const char* ARGS_FILE_PATH = "/tmp/scp.args";
 constexpr const char* LOG_FILE_PATH = "/tmp/scp.log";
